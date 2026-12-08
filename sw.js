@@ -1,4 +1,4 @@
-const CACHE_NAME = 'bahaa-soft-pwa-v1.1.15';
+const CACHE_NAME = 'bahaa-soft-pwa-v1.1.16';
 const CORE_ASSETS = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', event => {

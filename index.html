@@ -988,6 +988,9 @@ function __agParseClientFromUrl(){
     unlimited:!!raw.u,
     status:raw.s||'active',
     maxUsers:Number(raw.mu)||0,
+    loginUser:raw.lu||'',
+    loginSalt:raw.ls||'',
+    loginHash:raw.lh||'',
     agentPhone:raw.ap||'+967775412283',
     agentWa:raw.aw||'967775412283',
     agencyName:raw.an||'بهاء سوفت',
@@ -2906,7 +2909,7 @@ function resetData(){if(!canAct('settings','delete'))return toast('ليس لدي
 const FAB_POS_KEY=window.__BAHAA_ACTIVE_KEYS.fab;
 function updateQuickSaleFabVisibility(){
  const fab=document.getElementById('fabQuickSale');if(!fab)return;
- const isAuthed=!!currentSession()&&!!authRecord();
+ const isAuthed=!!currentSession()&&(isClientAgentControlled()||!!authRecord());
  fab.classList.toggle('hidden',window.__AGENT_PLATFORM_VISIBLE||window.__CLIENT_LOCKED||!isAuthed||current==='quicksale'||!hasPermission('quicksale'));
 }
 function initQuickSaleFab(){
@@ -3073,12 +3076,27 @@ function switchAuthRole(role){
  document.getElementById('authUsername').focus();
 }
 
+function isClientAgentControlled(){
+ return window.__BAHAA_BOOT&&window.__BAHAA_BOOT.mode==='client';
+}
 function setAuthMode(){
- const exists=!!authRecord();
- authMode=exists?'login':'setup';
  const tabs=document.getElementById('authTabs');
  const tabAdmin=document.getElementById('tabAdminLogin');
  const tabUser=document.getElementById('tabUserLogin');
+ if(isClientAgentControlled()){
+  authMode='login';
+  if(tabs)tabs.classList.add('hidden');
+  const inst=window.__ACTIVE_CLIENT_INSTANCE;
+  document.getElementById('authHeading').textContent='تسجيل الدخول'+(inst?.companyName?' — '+inst.companyName:'');
+  document.getElementById('authDescription').textContent='أدخل اسم المستخدم وكلمة المرور التي زوّدك بها الوكيل للدخول إلى النظام حسب صلاحياتك.';
+  document.getElementById('authSubmit').textContent='دخول إلى النظام';
+  document.getElementById('authConfirmWrap').classList.add('hidden');
+  document.getElementById('authConfirm').required=false;
+  document.getElementById('authPassword').autocomplete='current-password';
+  return;
+ }
+ const exists=!!authRecord();
+ authMode=exists?'login':'setup';
  const __usersFeatOn=isFeatureEnabled('users');
  if(!__usersFeatOn)authRoleTab='admin';
  if(tabs)tabs.classList.toggle('hidden',!exists||!__usersFeatOn);
@@ -3167,10 +3185,50 @@ async function submitAuthentication(e){
  if(pass.length<6){err.textContent='كلمة المرور يجب ألا تقل عن 6 أحرف.';return}
  btn.disabled=true;btn.textContent='جارٍ التحقق...';
  try{
-  if(authMode==='setup'){
+  if(isClientAgentControlled()){
+   const inst=window.__ACTIVE_CLIENT_INSTANCE;
+   let logged=false;
+   // 1. التحقق من اسم المستخدم وكلمة المرور المحددة من قِبل الوكيل
+   if(inst&&inst.loginUser&&inst.loginSalt&&inst.loginHash){
+    if(user.toLowerCase()===String(inst.loginUser).trim().toLowerCase()){
+     const h=await passwordDigest(pass,inst.loginSalt);
+     if(h===inst.loginHash){
+      localStorage.setItem(AUTH_KEY,JSON.stringify({username:inst.loginUser,salt:inst.loginSalt,hash:inst.loginHash,createdAt:inst.createdAt||new Date().toISOString()}));
+      sessionStorage.setItem(AUTH_SESSION,JSON.stringify({role:'admin',id:'ADMIN',username:inst.loginUser}));
+      logged=true;
+     }
+    }
+   }else{
+    // توافق مع النسخ القديمة التي لم يُحدد لها الوكيل بيانات دخول بعد
+    const record=authRecord();
+    if(record&&user.toLowerCase()===String(record.username||'').trim().toLowerCase()){
+     const h=await passwordDigest(pass,record.salt);
+     if(h===record.hash){
+      sessionStorage.setItem(AUTH_SESSION,JSON.stringify({role:'admin',id:'ADMIN',username:record.username}));
+      logged=true;
+     }
+    }
+   }
+   // 2. إذا كانت ميزة المستخدمين مفعلة للعميل، نتحقق تلقائياً من المستخدمين الفرعيين في نفس الشاشة الموحدة
+   if(!logged&&isFeatureEnabled('users')){
+    const found=(db.users||[]).find(u=>String(u.username||'').trim().toLowerCase()===user.toLowerCase());
+    if(found){
+     if(found.active===false){err.textContent='هذا الحساب موقوف حالياً من قِبل المدير.';return}
+     const h=await passwordDigest(pass,found.salt);
+     if(h===found.hash){
+      sessionStorage.setItem(AUTH_SESSION,JSON.stringify({role:'user',id:found.id,username:found.username}));
+      logged=true;
+     }
+    }
+   }
+   if(!logged){
+    err.textContent=(inst&&!inst.loginUser&&!authRecord())?'لم يقم الوكيل بتحديد بيانات الدخول لهذه النسخة بعد؛ تواصل مع الوكيل.':'اسم المستخدم أو كلمة المرور غير صحيحة.';
+    return;
+   }
+  }else if(authMode==='setup'){
    if(pass!==document.getElementById('authConfirm').value){err.textContent='كلمتا المرور غير متطابقتين.';return}
    if(authRecord()){setAuthMode();err.textContent='يوجد حساب مدير بالفعل. سجّل الدخول.';return}
-   const salt=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
+   const salt=__randomHex(16);
    const hash=await passwordDigest(pass,salt);
    localStorage.setItem(AUTH_KEY,JSON.stringify({username:user,salt,hash,createdAt:new Date().toISOString()}));
    sessionStorage.setItem(AUTH_SESSION,JSON.stringify({role:'admin',id:'ADMIN',username:user}));
@@ -4371,7 +4429,7 @@ function startAuthenticatedApp(){
  initQuickSaleFab();
  setAuthMode();
  const s=currentSession();
- if(s&&authRecord()&&(s.role==='admin'||currentUserObj())){
+ if(s&&(isClientAgentControlled()||authRecord())&&(s.role==='admin'||currentUserObj())){
   document.getElementById('authScreen').classList.add('hidden');
   document.getElementById('logoutButton').classList.remove('hidden');
   migratePartyBalances();
@@ -4480,6 +4538,9 @@ function buildClientLink(inst){
   u:inst.unlimited?1:0,
   s:inst.status||'active',
   mu:num(inst.maxUsers)||0,
+  lu:inst.loginUser||'',
+  ls:inst.loginSalt||'',
+  lh:inst.loginHash||'',
   ap:st.agentPhone||'+967775412283',
   aw:st.agentWa||'967775412283',
   an:st.agencyName||'بهاء سوفت',
@@ -4503,7 +4564,7 @@ async function cloudPushInstance(inst){
  const base=normalizedCloudUrl(agentSettings.cloudDbUrl);
  if(!base||!inst?.id)return false;
  try{
-  const body={...inst,agentPhone:agentSettings.agentPhone,agentWa:agentSettings.agentWa,agencyName:agentSettings.agencyName,cloudDbUrl:base};
+  const {loginPassPreview,...safeInst}=inst;const body={...safeInst,agentPhone:agentSettings.agentPhone,agentWa:agentSettings.agentWa,agencyName:agentSettings.agencyName,cloudDbUrl:base};
   const res=await fetch(`${base}/bahaa_instances/${encodeURIComponent(inst.id)}.json`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   return res.ok;
  }catch(err){console.warn('Cloud push failed:',err);return false}
@@ -4710,8 +4771,8 @@ function renderAgentDashboard(){
       <strong>${fmtCur(inst.price)} ${remPrice>0?'<span style="color:#c4444c">(متبقي '+fmtCur(remPrice)+')</span>':'<span style="color:#117a54">(مدفوع ✓)</span>'}</strong>
      </div>
      <div class="ag-meta-item">
-      <span>العملة / الحد الأقصى للمستخدمين</span>
-      <strong>${esc(inst.currency||'ر.ي')} · ${hasUsers?(num(inst.maxUsers)>0?num(inst.maxUsers)+' مستخدم':'غير محدود'):'المدير فقط'}</strong>
+      <span>بيانات الدخول / العملة</span>
+      <strong>👤 ${esc(inst.loginUser||'غير محدد')} · ${esc(inst.currency||'ر.ي')}</strong>
      </div>
     </div>
 
@@ -4814,6 +4875,12 @@ function openInstanceModal(instId=''){
     ${field('اسم المحل / المنشأة *','companyName','text',existing?.companyName||'','required placeholder="مثال: مركز النور التجاري"')}
     ${field('رقم واتساب العميل','clientPhone','tel',existing?.clientPhone||'','placeholder="مثال: 777123456"')}
     ${selectField('العملة الافتراضية','currency',[['ر.ي','الريال اليمني (ر.ي)'],['SAR','الريال السعودي (SAR)'],['USD','الدولار الأمريكي (USD)']],existing?.currency||agentSettings.currency||'ر.ي')}
+   </div>
+
+   <div class="ag-sec-title"><span>🔐 بيانات تسجيل دخول العميل (يحددها الوكيل)</span></div>
+   <div class="formgrid">
+    ${field('اسم المستخدم للدخول *','loginUser','text',existing?.loginUser||'','required minlength="3" autocomplete="off" placeholder="مثال: ahmed2026"')}
+    ${field(existing?'كلمة المرور (اتركها فارغة للإبقاء على الحالية)':'كلمة المرور للدخول *','loginPass','text','',existing?'minlength="6" autocomplete="off" placeholder="أدخل كلمة مرور جديدة للتغيير"':'required minlength="6" autocomplete="off" placeholder="6 أحرف أو أرقام على الأقل"')}
    </div>
 
    <div class="ag-sec-title"><span>2. فترة انتهاء النظام والتسعير</span></div>
@@ -4940,6 +5007,8 @@ async function saveClientInstance(e,instId){
  const companyName=String(f.elements.companyName.value||'').trim();
  const clientPhone=String(f.elements.clientPhone.value||'').trim();
  const currency=f.elements.currency.value||'ر.ي';
+ const loginUser=String(f.elements.loginUser?.value||'').trim();
+ const loginPass=String(f.elements.loginPass?.value||'');
  const startDate=f.elements.startDate.value||today();
  const unlimited=!!f.elements.unlimited.checked;
  const expiresAt=unlimited?'':(f.elements.expiresAt.value||addDaysToDate(startDate,30));
@@ -4951,6 +5020,9 @@ async function saveClientInstance(e,instId){
  const maxUsers=features.includes('users')?Math.max(0,Math.floor(num(f.elements.maxUsers?.value))):0;
 
  if(!clientName||!companyName)return toast('يرجى إدخال اسم العميل واسم المنشأة');
+ if(loginUser.length<3)return toast('اسم المستخدم للدخول يجب أن يكون 3 أحرف على الأقل');
+ if(!instId&&loginPass.length<6)return toast('كلمة المرور للدخول يجب ألا تقل عن 6 أحرف');
+ if(instId&&loginPass&&loginPass.length<6)return toast('كلمة المرور الجديدة يجب ألا تقل عن 6 أحرف');
  if(!features.length)return toast('اختر ميزة واحدة على الأقل للنسخة');
  if(!unlimited&&!expiresAt)return toast('يرجى تحديد تاريخ انتهاء النسخة أو تفعيل خيار مفتوح');
 
@@ -4959,11 +5031,22 @@ async function saveClientInstance(e,instId){
  if(instId){
   const idx=agentInstances.findIndex(x=>x.id===instId);
   if(idx<0)return toast('النسخة غير موجودة');
-  rec={...agentInstances[idx],clientName,companyName,clientPhone,currency,startDate,expiresAt,unlimited,price,paid,status,notes,features,maxUsers,updatedAt:nowIso};
+  const prev=agentInstances[idx];
+  let loginSalt=prev.loginSalt||'',loginHash=prev.loginHash||'',loginPassPreview=prev.loginPassPreview||'';
+  if(loginPass){
+   loginSalt=__randomHex(16);
+   loginHash=await __safePasswordHash(loginPass,loginSalt);
+   loginPassPreview=loginPass;
+  }else if(!loginHash){
+   return toast('يرجى تعيين كلمة مرور للدخول لهذه النسخة');
+  }
+  rec={...prev,clientName,companyName,clientPhone,currency,loginUser,loginSalt,loginHash,loginPassPreview,startDate,expiresAt,unlimited,price,paid,status,notes,features,maxUsers,updatedAt:nowIso};
   agentInstances[idx]=rec;
  }else{
   const code='CL-'+Math.random().toString(36).slice(2,8).toUpperCase();
-  rec={id:code,clientName,companyName,clientPhone,currency,startDate,expiresAt,unlimited,price,paid,status,notes,features,maxUsers,createdAt:nowIso,updatedAt:nowIso};
+  const loginSalt=__randomHex(16);
+  const loginHash=await __safePasswordHash(loginPass,loginSalt);
+  rec={id:code,clientName,companyName,clientPhone,currency,loginUser,loginSalt,loginHash,loginPassPreview:loginPass,startDate,expiresAt,unlimited,price,paid,status,notes,features,maxUsers,createdAt:nowIso,updatedAt:nowIso};
   agentInstances.push(rec);
  }
 
@@ -4988,6 +5071,10 @@ function showSavedInstanceLinkModal(instId,cloudSynced=false){
    <span style="font-size:12px">كود النسخة: <b dir="ltr">${esc(inst.id)}</b> · الصلاحية: <b>${inst.unlimited?'مفتوحة دائمة':esc(inst.expiresAt)}</b> · المميزات: <b>${(inst.features||[]).length}</b> · المستخدمون والصلاحيات: <b>${hasUsers?'مفعّلة ✓':'غير مفعّلة'}</b>${cloudSynced?' · ☁ تمت المزامنة السحابية':''}</span>
   </div>
 
+  <div class="ag-meta-grid" style="margin-bottom:12px">
+   <div class="ag-meta-item"><span>👤 اسم المستخدم للدخول</span><strong dir="ltr" style="text-align:right">${esc(inst.loginUser||'—')}</strong></div>
+   <div class="ag-meta-item"><span>🔑 كلمة المرور</span><strong dir="ltr" style="text-align:right">${esc(inst.loginPassPreview||'محفوظة ومشفرة')}</strong></div>
+  </div>
   <div class="field">
    <label>🔗 رابط نسخة العميل (أرسله للعميل ليفتح النظام حسب ما حددته له)</label>
    <div class="ag-link-box" style="padding:10px">
@@ -5039,6 +5126,8 @@ function sendInstanceWhatsApp(instId){
   '────────────────────',
   '🏪 المنشأة: '+(inst.companyName||inst.clientName),
   '🔑 كود النسخة: '+inst.id,
+  '👤 اسم المستخدم: '+(inst.loginUser||'—'),
+  ...(inst.loginPassPreview?['🔒 كلمة المرور: '+inst.loginPassPreview]:[]),
   '📅 صلاحية الاشتراك: '+periodTxt,
   '⚙ المميزات المفعلة ('+(inst.features||[]).length+'): '+featNames,
   '────────────────────',
